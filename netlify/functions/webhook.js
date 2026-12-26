@@ -9,6 +9,8 @@ const supabase = createClient(
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
+const CHANNEL = "@Applefreelanceinfo";
+const CHANNEL_URL = "https://t.me/Applefreelanceinfo";
 
 async function telegram(method, body) {
   const response = await fetch(
@@ -20,28 +22,55 @@ async function telegram(method, body) {
     }
   );
 
-  if (!response.ok) {
-    throw new Error("Telegram API error");
+  const result = await response.json();
+
+  if (!response.ok || !result.ok) {
+    throw new Error(`Telegram ${method}: ${result.description || response.status}`);
   }
 
-  return response.json();
+  return result;
 }
 
-async function sendMessage(chatId, text, keyboard) {
+async function sendMessage(chatId, text, replyMarkup = null) {
   return telegram("sendMessage", {
     chat_id: chatId,
     text,
-    reply_markup: keyboard
-      ? { keyboard, resize_keyboard: true }
-      : { remove_keyboard: true }
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {})
   });
 }
 
-const mainMenu = [
-  ["Kerjakan Tugas", "Buat Tugas"],
-  ["Referral", "Kontak Admin"],
-  ["Penarikan", "Top Up"]
-];
+async function answerCallback(callbackId, text) {
+  return telegram("answerCallbackQuery", {
+    callback_query_id: callbackId,
+    text
+  });
+}
+
+const mainMenu = {
+  keyboard: [
+    ["Kerjakan Tugas", "Buat Tugas"],
+    ["Referral", "Kontak Admin"],
+    ["Penarikan", "Top Up"]
+  ],
+  resize_keyboard: true
+};
+
+const joinKeyboard = {
+  inline_keyboard: [
+    [
+      {
+        text: "Gabung Channel",
+        url: CHANNEL_URL
+      }
+    ],
+    [
+      {
+        text: "Cek Keanggotaan",
+        callback_data: "check_membership"
+      }
+    ]
+  ]
+};
 
 function hashCode(code) {
   return crypto.createHash("sha256").update(code).digest("hex");
@@ -60,7 +89,8 @@ async function startRegistration(message) {
       telegram_id: telegramId,
       code_hash: hashCode(code),
       expires_at: new Date(Date.now() + 120000).toISOString(),
-      attempts: 0
+      attempts: 0,
+      captcha_verified: false
     });
 
   if (error) throw error;
@@ -87,6 +117,15 @@ async function handleCaptcha(message) {
     return;
   }
 
+  if (challenge.captcha_verified) {
+    await sendMessage(
+      message.chat.id,
+      "CAPTCHA sudah berhasil. Silakan bergabung ke channel Apple Freelance Info.",
+      joinKeyboard
+    );
+    return;
+  }
+
   if (
     Date.now() > new Date(challenge.expires_at).getTime() ||
     challenge.attempts >= 3
@@ -98,15 +137,13 @@ async function handleCaptcha(message) {
 
     await sendMessage(
       message.chat.id,
-      "Kode kedaluwarsa. Kirim /start untuk kode baru."
+      "Kode kedaluwarsa atau percobaan habis. Kirim /start untuk kode baru."
     );
-
     return;
   }
 
   const entered = String(message.text || "").trim();
   const validFormat = /^\d{6}$/.test(entered);
-
   const expected = Buffer.from(challenge.code_hash, "hex");
   const actual = Buffer.from(hashCode(entered), "hex");
 
@@ -143,17 +180,86 @@ async function handleCaptcha(message) {
     return;
   }
 
+  const { error: updateError } = await supabase
+    .from("registration_challenges")
+    .update({
+      captcha_verified: true,
+      expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString()
+    })
+    .eq("telegram_id", telegramId);
+
+  if (updateError) throw updateError;
+
+  await sendMessage(
+    message.chat.id,
+    "CAPTCHA berhasil!\n\nLangkah berikutnya, bergabunglah ke channel resmi Apple Freelance Info. Setelah itu tekan Cek Keanggotaan.",
+    joinKeyboard
+  );
+}
+
+async function handleMembershipCheck(callback) {
+  const telegramId = String(callback.from.id);
+  const chatId = callback.message.chat.id;
+
+  const { data: challenge, error } = await supabase
+    .from("registration_challenges")
+    .select("*")
+    .eq("telegram_id", telegramId)
+    .maybeSingle();
+
+  if (error) throw error;
+
+  if (
+    !challenge ||
+    !challenge.captcha_verified ||
+    Date.now() > new Date(challenge.expires_at).getTime()
+  ) {
+    await answerCallback(callback.id, "Sesi verifikasi berakhir. Kirim /start lagi.");
+    return;
+  }
+
+  const membership = await telegram("getChatMember", {
+    chat_id: CHANNEL,
+    user_id: telegramId
+  });
+
+  const member = membership.result;
+
+  const isMember =
+    member.status === "creator" ||
+    member.status === "administrator" ||
+    member.status === "member" ||
+    (member.status === "restricted" && member.is_member === true);
+
+  if (!isMember) {
+    await answerCallback(
+      callback.id,
+      "Kamu belum bergabung dengan channel."
+    );
+
+    await sendMessage(
+      chatId,
+      "Silakan bergabung dahulu ke channel Apple Freelance Info, lalu tekan Cek Keanggotaan.",
+      joinKeyboard
+    );
+
+    return;
+  }
+
   const { error: insertError } = await supabase
     .from("users")
-    .insert({
-      telegram_id: telegramId,
-      username: message.from.username || null,
-      full_name: [
-        message.from.first_name,
-        message.from.last_name
-      ].filter(Boolean).join(" "),
-      role: "worker"
-    });
+    .upsert(
+      {
+        telegram_id: telegramId,
+        username: callback.from.username || null,
+        full_name: [
+          callback.from.first_name,
+          callback.from.last_name
+        ].filter(Boolean).join(" "),
+        role: "worker"
+      },
+      { onConflict: "telegram_id" }
+    );
 
   if (insertError) throw insertError;
 
@@ -162,8 +268,10 @@ async function handleCaptcha(message) {
     .delete()
     .eq("telegram_id", telegramId);
 
+  await answerCallback(callback.id, "Keanggotaan berhasil diverifikasi!");
+
   await sendMessage(
-    message.chat.id,
+    chatId,
     "Pendaftaran berhasil! Selamat datang di Apple Freelance.",
     mainMenu
   );
@@ -225,10 +333,12 @@ exports.handler = async (event) => {
     };
   }
 
-  if (
-    !WEBHOOK_SECRET ||
-    event.headers["x-telegram-bot-api-secret-token"] !== WEBHOOK_SECRET
-  ) {
+  const headers = event.headers || {};
+  const secretHeader = Object.entries(headers).find(
+    ([key]) => key.toLowerCase() === "x-telegram-bot-api-secret-token"
+  )?.[1];
+
+  if (!WEBHOOK_SECRET || secretHeader !== WEBHOOK_SECRET) {
     return {
       statusCode: 401,
       body: "Unauthorized"
@@ -238,15 +348,20 @@ exports.handler = async (event) => {
   try {
     const update = JSON.parse(event.body || "{}");
 
-    await handleMessage(update.message);
+    if (update.callback_query) {
+      if (update.callback_query.data === "check_membership") {
+        await handleMembershipCheck(update.callback_query);
+      }
+    } else if (update.message) {
+      await handleMessage(update.message);
+    }
 
     return {
       statusCode: 200,
       body: "OK"
     };
   } catch (error) {
-    console.error("Webhook error:", error.message);
-
+    console.error("Webhook error:", error);
     return {
       statusCode: 200,
       body: "OK"
