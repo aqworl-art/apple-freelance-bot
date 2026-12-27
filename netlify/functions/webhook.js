@@ -14,21 +14,21 @@ const CHANNEL_URL = "https://t.me/Applefreelanceinfo";
 
 const mainMenu = {
   keyboard: [
-    ["Kerjakan Tugas", "Buat Tugas"],
-    ["Tugas Saya", "Kirim Bukti"],
-    ["Referral", "Kontak Admin"],
-    ["Penarikan", "Top Up"]
+    ["🎯 Kerjakan Tugas", "➕ Buat Tugas"],
+    ["📋 Tugas Saya", "📸 Kirim Bukti"],
+    ["👥 Referral", "💬 Kontak Admin"],
+    ["💸 Penarikan", "💳 Top Up"]
   ],
   resize_keyboard: true
 };
 
 const adminMenu = {
   keyboard: [
-    ["Kerjakan Tugas", "Buat Tugas"],
-    ["Tugas Saya", "Kirim Bukti"],
-    ["Referral", "Kontak Admin"],
-    ["Penarikan", "Top Up"],
-    ["Panel Admin"]
+    ["🎯 Kerjakan Tugas", "➕ Buat Tugas"],
+    ["📋 Tugas Saya", "📸 Kirim Bukti"],
+    ["👥 Referral", "💬 Kontak Admin"],
+    ["💸 Penarikan", "💳 Top Up"],
+    ["🛠 Panel Admin"]
   ],
   resize_keyboard: true
 };
@@ -158,18 +158,43 @@ function menuFor(user) {
   return user.role === "admin" ? adminMenu : mainMenu;
 }
 
-function dashboard(user) {
-  return (
-    `APPLE FREELANCE\n\n` +
-    `Dashboard Akun\n\n` +
-    `ID Akun: ${user.account_id || "-"}\n` +
-    `Saldo: ${rp(user.balance)}\n` +
-    `Level: ${user.level || "Pemula"}\n` +
-    `Tugas Selesai: ${user.total_completed || 0}\n` +
-    `Referral: ${user.referral_count || 0}\n` +
-    `Rating: ${Number(user.rating) || "Belum Memiliki Rating"}\n` +
-    `Status: ${user.status || "active"}`
-  );
+// a failed stat shows "-" so /start never breaks
+const stat = (p) => p.then(({ data, count, error }) => (error ? null : count ?? data)).catch(() => null);
+
+async function dashboard(u, from) {
+  const head = { count: "exact", head: true };
+  const wib = 7 * 3600 * 1000;
+  const today = new Date(Math.floor((Date.now() + wib) / 864e5) * 864e5 - wib).toISOString(); // 00:00 WIB
+  const [takenToday, created, rejected, earned] = await Promise.all([
+    stat(supabase.from("submissions").select("*", head).eq("worker_id", u.id).gte("created_at", today)),
+    stat(supabase.from("tasks").select("*", head).eq("employer_id", u.id)),
+    stat(supabase.from("submissions").select("*", head).eq("worker_id", u.id).eq("status", "rejected")),
+    stat(supabase.from("af_ledger").select("amount").eq("user_ref", String(u.id)).eq("kind", "reward"))
+  ]);
+  const total = earned && rp(earned.reduce((sum, r) => sum + Number(r.amount), 0));
+  const name = from.first_name || u.full_name || "Teman";
+
+  return `👋 Halo, ${name}! Selamat datang di 𝗔𝗣𝗣𝗟𝗘 𝗙𝗥𝗘𝗘𝗟𝗔𝗡𝗖𝗘 ✨
+
+╭━━━━━━━━━━━━━━━━━╮
+      👤 𝗔𝗞𝗨𝗡 𝗦𝗔𝗬𝗔 👤
+╰━━━━━━━━━━━━━━━━━╯
+
+├ Nama: ${name}
+├ ID Akun: ${u.account_id}
+├ ID Telegram: ${from.id}
+└ Username: ${from.username ? "@" + from.username : "-"}
+
+💰 Saldo: ${rp(u.balance)}
+├ ✅ Tugas Selesai: ${u.total_completed || 0}
+├ 📅 Tugas Diambil Hari Ini: ${takenToday ?? "-"}
+├ 📥 Tugas Dibuat: ${created ?? "-"}
+├ 💸 Total Pendapatan: ${total ?? "-"}
+├ ⚠️ Ditolak: ${rejected ?? "-"}
+├ 👥 Referral: ${u.referral_count || 0}
+└ ⭐ Rating: ${Number(u.rating) ? u.rating : "Belum ada"}
+
+⚡ Apple Freelance • kerja ringan, cuan jalan`;
 }
 
 // --------------------------------------------------
@@ -313,7 +338,7 @@ async function handleMembershipCheck(callback) {
 
   return sendMessage(
     chatId,
-    dashboard(user) + "\n\nSelamat datang di Apple Freelance.",
+    (await dashboard(user, callback.from)) + "\n\nSelamat datang di Apple Freelance.",
     menuFor(user)
   );
 }
@@ -1033,7 +1058,9 @@ async function handleMessage(message) {
   if (message.chat.type !== "private") return;
 
   const id = String(message.from.id);
-  const text = String(message.text || "").trim();
+  const raw = String(message.text || "").trim();
+  const isButton = adminMenu.keyboard.flat().includes(raw);
+  const text = isButton ? raw.replace(/^[^A-Za-z]+/, "") : raw;
 
   const user = await getUser(id);
 
@@ -1054,7 +1081,7 @@ async function handleMessage(message) {
 
     return sendMessage(
       message.chat.id,
-      dashboard(user),
+      await dashboard(user, message.from),
       menuFor(user)
     );
   }
@@ -1105,7 +1132,7 @@ async function handleMessage(message) {
   if (text === "Kerjakan Tugas") {
     await clearSession(id);
 
-    await db(supabase.rpc("af_expire"));
+    await db(supabase.rpc("af_expire")).catch((e) => console.error(e.message));
 
     const tasks = await db(
       supabase
@@ -1273,7 +1300,7 @@ exports.handler = async (event) => {
     const permanent =
       error.permanent ||
       error.code === "P0001" ||
-      /^(22|23|42)/.test(error.code || "");
+      /^(22|23|42|PGRST2)/.test(error.code || "");
 
     if (!permanent) {
       try {
